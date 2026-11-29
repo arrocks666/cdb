@@ -19,6 +19,7 @@ import { LiveProduct } from "@/lib/liveProduct";
 import { OrderService, Order } from "@/lib/OrderContext";
 import { loadSettings, DEFAULT_SETTINGS, type StoreSettings } from "@/lib/firestoreSettings";
 import { sendOrderEmail } from "@/lib/sendEmail";
+import { fileToThumb, makeOrderThumb } from "@/lib/orderImage";
 
 type ManualItem = {
   title: string;
@@ -26,6 +27,7 @@ type ManualItem = {
   quantity: number;
   image: string;
   variant: string;
+  imageOriginal?: string;
 };
 
 type SavedAddress = {
@@ -224,7 +226,22 @@ export default function NewAdminOrderPage() {
     setDistrict("");
   };
 
-  // ✅ REVERTED TO IMGBB UPLOAD
+  // ✅ Backup only: full-size copy on imgbb. Runs in the background and can
+  // fail silently — the order already has its own permanent copy.
+  const uploadBackupInBackground = async (idx: number, file: File) => {
+    try {
+      const fd = new FormData();
+      fd.append("image", file);
+      const res = await fetch("/api/admin/upload", { method: "POST", body: fd });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data?.url) updateItem(idx, { imageOriginal: data.url });
+    } catch {
+      // Ignored on purpose.
+    }
+  };
+
+  // ✅ Photo attach: local permanent copy FIRST, so it never depends on imgbb.
   const handleUploadPhoto = async (
     idx: number,
     e: React.ChangeEvent<HTMLInputElement>
@@ -250,27 +267,36 @@ export default function NewAdminOrderPage() {
 
       if (!isJpeg || !isSmall) {
         const { resizeImage } = await import("@/lib/resizeImage");
-        finalFile = await resizeImage(file, 1600, 0.85); 
+        finalFile = await resizeImage(file, 1600, 0.85);
       }
 
+      // 1) The permanent copy — instant, local, nothing can fail it.
+      const thumb = await fileToThumb(finalFile, 200, 0.7);
+
+      if (thumb) {
+        updateItem(idx, { image: thumb });
+        // 2) Full-size backup, best effort, after the UI already updated.
+        void uploadBackupInBackground(idx, finalFile);
+        return;
+      }
+
+      // 3) Only if the browser could not read the file at all, try the upload.
       const fd = new FormData();
       fd.append("image", finalFile);
-      
-      // ✅ Call your original ImgBB API route
-      const res = await fetch("/api/admin/upload", {
-        method: "POST",
-        body: fd,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Upload failed");
-      
+      const res = await fetch("/api/admin/upload", { method: "POST", body: fd });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || !data?.url) {
+        throw new Error("Could not read this image. Try a different JPG or PNG file.");
+      }
+
       updateItem(idx, { image: data.url });
-      
     } catch (err: any) {
-      console.error("Upload failed:", err);
+      console.error("Photo attach failed:", err);
       alert(
-        "Upload failed. Please try again.\n\n" +
-          (err?.message || "Unknown error")
+        "Could not attach this photo.\n\n" +
+          (err?.message || "Unknown error") +
+          "\n\nTry a JPG or PNG file."
       );
     } finally {
       setUploadingIndex(null);
@@ -353,21 +379,37 @@ export default function NewAdminOrderPage() {
       const orderId = await generateUniqueOrderId();
       const paymentLabel = PAYMENT_METHODS.find((p) => p.id === payment)?.label ?? "COD";
 
-      const mappedItems = items.map((it) => {
-        const base: Record<string, unknown> = {
-          productId: `manual-${it.title.slice(0, 20)}`,
-          colorId: "default",
-          quantity: it.quantity,
-          price: it.price,
-          title: it.title,
-          isLive: false,
-        };
-        const img = (it.image ?? "").trim();
-        const vr = (it.variant ?? "").trim();
-        if (img) base.image = img;
-        if (vr) base.variant = vr;
-        return base;
-      });
+      // ✅ Every item image is turned into a permanent embedded copy here, so
+      // the order can never show a broken image — whether the photo came from
+      // the admin's desktop or from image search.
+      const mappedItems = await Promise.all(
+        items.map(async (it) => {
+          const base: Record<string, unknown> = {
+            productId: `manual-${it.title.slice(0, 20)}`,
+            colorId: "default",
+            quantity: it.quantity,
+            price: it.price,
+            title: it.title,
+            isLive: false,
+          };
+
+          let img = (it.image ?? "").trim();
+          const vr = (it.variant ?? "").trim();
+
+          if (img && !img.startsWith("data:")) {
+            const frozen = await makeOrderThumb(img);
+            if (frozen) {
+              base.imageOriginal = img;
+              img = frozen;
+            }
+          }
+          if (it.imageOriginal) base.imageOriginal = it.imageOriginal;
+
+          if (img) base.image = img;
+          if (vr) base.variant = vr;
+          return base;
+        })
+      );
 
       const orderDoc: Record<string, unknown> = {
         id: orderId,

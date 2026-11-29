@@ -18,9 +18,11 @@ import {
   orderBy,
   serverTimestamp,
   setDoc,
+  updateDoc,
 } from "firebase/firestore";
 import { db, auth } from "./firebase";
 import { sendOrderEmail } from "./sendEmail";
+import { makeOrderThumb, MAX_THUMBS_PER_ORDER } from "./orderImage";
 
 export type OrderStatus =
   | "placed" | "confirmed" | "processing" | "shipped" | "arrived" | "out-for-delivery" | "delivered";
@@ -29,6 +31,9 @@ export type OrderItem = {
   productId: string; colorId: string; colorLabel?: string; size?: string;
   quantity: number; price: number; costPrice?: number; title?: string;
   image?: string; adminPhoto?: string; isLive?: boolean; variant?: string;
+  // ✅ Original remote URL, kept for records after `image` becomes a
+  // permanent embedded copy (data: URL). Never used for display.
+  imageOriginal?: string;
 };
 
 export type OrderPayment = {
@@ -51,8 +56,8 @@ export type Order = {
   address: { name: string; phone: string; address: string; district: string; email?: string; };
   transactionId?: string; paidAmount?: number; dueAmount?: number;
   paymentScreenshots?: string[]; payments?: OrderPayment[];
-  chinaOrderId?: string; chinaOrderIds?: string[];
-  adminNotes?: string; statusUpdatedAt?: unknown;
+  chinaOrderId?: string; chinaOrderIds?: string[]; adminNotes?: string;
+  statusUpdatedAt?: unknown;
   statusNotes?: { [status: string]: string };
   whatsappNumber?: string; selectedServices?: OrderService[]; charges?: OrderCharges;
 };
@@ -86,6 +91,55 @@ async function generateUniqueOrderId(): Promise<string> {
     if (!snap.exists()) return id;
   }
   return String(Date.now()).slice(-6);
+}
+
+/**
+ * ✅ Replace each item's third-party image URL with a permanent embedded copy.
+ *
+ * Never throws. Returns the updated item list, or null when there was nothing
+ * to do (or nothing could be fetched).
+ */
+export async function attachOrderThumbs(
+  orderId: string,
+  items: OrderItem[]
+): Promise<OrderItem[] | null> {
+  try {
+    const targets = items
+      .slice(0, MAX_THUMBS_PER_ORDER)
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => item.image && !item.image.startsWith("data:"));
+
+    if (targets.length === 0) return null;
+
+    const results = await Promise.all(
+      targets.map(async ({ item, index }) => ({
+        index,
+        thumb: await makeOrderThumb(item.image),
+      }))
+    );
+
+    const byIndex = new Map<number, string>();
+    for (const r of results) {
+      if (r.thumb) byIndex.set(r.index, r.thumb);
+    }
+    if (byIndex.size === 0) return null;
+
+    const updatedItems = items.map((item, index) => {
+      const thumb = byIndex.get(index);
+      if (!thumb) return item;
+      return { ...item, imageOriginal: item.image, image: thumb };
+    });
+
+    await updateDoc(doc(db, "orders", orderId), {
+      items: stripUndefined(updatedItems),
+      updatedAt: serverTimestamp(),
+    });
+
+    return updatedItems;
+  } catch (err) {
+    console.warn("[attachOrderThumbs] skipped:", err);
+    return null;
+  }
 }
 
 export function OrderProvider({ children }: { children: ReactNode }) {
@@ -124,18 +178,36 @@ export function OrderProvider({ children }: { children: ReactNode }) {
     }
     const newOrder: Order = { ...draft, id: orderId, userId: user.uid, userPhone: user.phoneNumber ?? null, createdAt: Date.now(), status: "placed", paidAmount, dueAmount, payments: initialPayments };
     const clean = stripUndefined({ ...newOrder, createdAtServer: serverTimestamp(), statusUpdatedAt: serverTimestamp() });
-    
+
     await setDoc(ref, clean);
-    
-    sendOrderEmail(newOrder).catch((err) => console.error("❌ Email sending failed:", err));
-    
+
+    // ✅ Show the order immediately.
     setOrders((prev) => [newOrder, ...prev]);
+
+    // ✅ EMAIL FIRST — fired straight away, so closing the tab can never swallow
+    // it. At this moment the product images are still live (the customer was
+    // just looking at them), so the email renders correctly today.
+    sendOrderEmail(newOrder).catch((err) =>
+      console.error("❌ Email sending failed:", err)
+    );
+
+    // ✅ THEN freeze the images into the order, in the background. Nothing waits
+    // on this: it only upgrades the stored URLs to permanent copies.
+    attachOrderThumbs(orderId, newOrder.items)
+      .then((updatedItems) => {
+        if (!updatedItems) return;
+        setOrders((prev) =>
+          prev.map((o) => (o.id === orderId ? { ...o, items: updatedItems } : o))
+        );
+      })
+      .catch(() => {});
+
     return newOrder;
   };
 
   const getOrder = (id: string) => orders.find((o) => o.id === id);
   const refresh = async () => { await fetchOrders(); };
-  const clear = () => setOrders([]);
+  const clear = () => { setOrders([]); };
 
   return (
     <OrderContext.Provider value={{ orders, loading, addOrder, getOrder, refresh, clear }}>

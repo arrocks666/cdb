@@ -32,17 +32,22 @@ export default function ForgotPasswordPage() {
     }
 
     try {
-      // ✅ Call the API route we created earlier to update the password
+      // ✅ Calls the API route that sets the new password
       const res = await fetch("/api/auth/send-reset-email", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone, newPassword }),
       });
 
-      const data = await res.json();
-      
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to reset password.");
+      // ✅ The API always returns JSON, but guard anyway so a proxy/CDN error
+      // page can never surface to the customer as "Unexpected token '<'".
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || !data?.success) {
+        throw new Error(
+          data?.error ||
+            "Password reset failed. Please try again or message us on WhatsApp."
+        );
       }
 
       setMessage("Password reset successfully! Redirecting to login...");

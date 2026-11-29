@@ -5,6 +5,26 @@ import { Order, STATUS_LABELS, OrderStatus } from "@/lib/OrderContext";
 // ✅ Where customer replies will be sent
 const REPLY_TO_EMAIL = "orderchinadailybazar@gmail.com"; // 👈 Change this to your client's real Gmail
 
+// ✅ Public base URL used to build image links inside emails.
+const PUBLIC_BASE =
+  process.env.NEXT_PUBLIC_SITE_URL || "https://chinadailybazar.com";
+
+/**
+ * ✅ Email-safe image URL.
+ *
+ * Order images are stored as data: URLs (permanent, can never break) but email
+ * clients strip data: URLs. So when the image is embedded, the email points at
+ * our own endpoint, which serves those same bytes as a normal image:
+ *   https://chinadailybazar.com/api/order-image?order=123456&i=0
+ */
+function emailImageSrc(order: Order, image: string | undefined, index: number): string {
+  if (!image) return "";
+  if (image.startsWith("data:")) {
+    return `${PUBLIC_BASE}/api/order-image?order=${encodeURIComponent(order.id)}&i=${index}`;
+  }
+  return image;
+}
+
 // ✅ A beautiful branded email wrapper
 function emailWrapper(title: string, content: string) {
   return `
@@ -44,11 +64,13 @@ async function sendEmailViaAPI(to: string, subject: string, html: string) {
 export async function sendOrderEmail(order: Order) {
   if (!order.address?.email) return { success: false, error: "No email" };
 
-  const itemsHtml = order.items.map(item => `
+  const itemsHtml = order.items.map((item, index) => {
+    const src = emailImageSrc(order, item.image, index);
+    return `
     <tr>
       <td style="padding: 10px 0; border-bottom: 1px solid #eee;">
         <div style="display: flex; align-items: center; gap: 10px;">
-          ${item.image ? `<img src="${item.image}" alt="img" style="width: 50px; height: 50px; object-fit: contain; border-radius: 4px; border: 1px solid #eee;" />` : ''}
+          ${src ? `<img src="${src}" alt="img" style="width: 50px; height: 50px; object-fit: contain; border-radius: 4px; border: 1px solid #eee;" />` : ''}
           <div>
             <p style="margin: 0; font-weight: bold; color: #333; font-size: 14px;">${item.title || 'Product'}</p>
             <p style="margin: 2px 0 0 0; color: #666; font-size: 12px;">Qty: ${item.quantity} ${item.variant ? `| Variant: ${item.variant}` : ''}</p>
@@ -57,7 +79,8 @@ export async function sendOrderEmail(order: Order) {
       </td>
       <td style="padding: 10px 0; border-bottom: 1px solid #eee; text-align: right; font-weight: bold; color: #D32F2F; font-size: 14px;">${formatBDT(item.price * item.quantity)}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 
   const servicesHtml = order.selectedServices && order.selectedServices.length > 0 
     ? order.selectedServices.map(s => `
@@ -80,7 +103,6 @@ export async function sendOrderEmail(order: Order) {
       <tr><td style="color: #666;">Subtotal</td><td style="text-align: right; color: #333;">${formatBDT(order.subtotal)}</td></tr>
       ${order.selectedServices && order.selectedServices.length > 0 ? `<tr><td style="color: #666;">Services</td><td style="text-align: right; color: #333;">${formatBDT(order.selectedServices.reduce((sum, s) => sum + s.price, 0))}</td></tr>` : ''}
       
-      <!-- ✅ FIXED: Changed 'Free' to '---' -->
       <tr><td style="color: #666;">Shipping</td><td style="text-align: right; color: #333;">${order.shipping > 0 ? formatBDT(order.shipping) : '---'}</td></tr>
       
       <tr><td style="font-weight: bold; color: #333; padding-top: 10px; border-top: 2px solid #eee;">Total</td><td style="text-align: right; font-weight: bold; color: #D32F2F; font-size: 18px; padding-top: 10px; border-top: 2px solid #eee;">${formatBDT(order.total)}</td></tr>
