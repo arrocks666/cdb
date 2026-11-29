@@ -17,14 +17,12 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // ✅ FIX: Move the redirect logic into a useEffect to prevent React warnings
   useEffect(() => {
     if (user) {
       router.push("/account");
     }
   }, [user, router]);
 
-  // ✅ FIX: Show a loading screen while redirecting instead of returning null
   if (user) {
     return (
       <div className="min-h-screen bg-bg-secondary flex items-center justify-center">
@@ -49,7 +47,6 @@ export default function LoginPage() {
       const email = `${normalized}@chinadailybazar.app`;
 
       await signInWithEmailAndPassword(auth, email, password);
-      // The useEffect above will handle the redirect
     } catch (err: any) {
       console.error(err);
       if (
@@ -104,6 +101,7 @@ export default function LoginPage() {
               <label className="block text-[11px] font-medium text-text-secondary md:text-xs">
                 Password
               </label>
+              {/* ✅ FIX: Correct Link to the new Forgot Password flow */}
               <Link
                 href="/forgot-password"
                 className="text-[11px] font-semibold text-gold-primary hover:underline md:text-xs"
