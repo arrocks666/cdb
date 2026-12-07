@@ -5,24 +5,40 @@
 //   { "ok": true,  "adminAuth": "ok",    "source": "base64" }
 //   { "ok": false, "adminAuth": "error", "source": "none", "reason": "missing-env", ... }
 //
-// Makes no network call to Firebase, so it is safe to refresh as often as you like.
-
-import { getAdminConfigStatus } from "@/lib/firebaseAdmin";
+// The firebase-admin import is DYNAMIC and wrapped in try/catch on purpose: if
+// the SDK itself fails to load (bundling/native-module problems), this endpoint
+// must still answer with JSON instead of an HTML 500 page.
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const status = getAdminConfigStatus();
+  try {
+    const { getAdminConfigStatus } = await import("@/lib/firebaseAdmin");
+    const status = getAdminConfigStatus();
 
-  return Response.json(
-    {
-      ok: status.ok,
-      adminAuth: status.adminAuth,
-      source: status.source,
-      ...(status.ok ? {} : { reason: status.reason, detail: status.detail }),
-      time: new Date().toISOString(),
-    },
-    { status: status.ok ? 200 : 503 }
-  );
+    return Response.json(
+      {
+        ok: status.ok,
+        adminAuth: status.adminAuth,
+        source: status.source,
+        ...(status.ok ? {} : { reason: status.reason, detail: status.detail }),
+        time: new Date().toISOString(),
+      },
+      { status: status.ok ? 200 : 503 }
+    );
+  } catch (err: any) {
+    // The SDK module itself blew up (native module / bundling problem).
+    return Response.json(
+      {
+        ok: false,
+        adminAuth: "error",
+        source: "unknown",
+        reason: "import-failed",
+        detail: String(err?.message ?? err).slice(0, 300),
+        time: new Date().toISOString(),
+      },
+      { status: 503 }
+    );
+  }
 }
