@@ -1,41 +1,110 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { doc, getDoc } from "firebase/firestore";
 import { formatBDT } from "@/lib/data";
-import { useProducts } from "@/lib/ProductsContext";
+import { useProducts, type Product } from "@/lib/ProductsContext";
 import { useCart } from "@/lib/CartContext";
+import { db } from "@/lib/firebase";
+
+type CartRow = {
+  key: string;
+  productId: string;
+  title: string;
+  image: string;
+  price: number;
+  colorId: string;
+  size?: string;
+  quantity: number;
+  lineTotal: number;
+  href: string;
+  isLive: boolean;
+  missing?: boolean;
+};
 
 export default function CartPage() {
   const router = useRouter();
   const cart = useCart();
-  const { products } = useProducts();
+  const { products, loading: productsLoading } = useProducts();
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [editingQty, setEditingQty] = useState<Record<string, string>>({});
 
-  const cartRows = useMemo(() => {
-    return cart.items
-      .map((item) => {
-        if (item.isLive && item.liveSnapshot) {
-          return {
-            key: `${item.productId}-${item.colorId}`,
-            productId: item.productId,
-            title: item.liveSnapshot.title,
-            image: item.liveSnapshot.image,
-            price: item.liveSnapshot.price,
-            colorId: item.colorId,
-            size: item.size,
-            quantity: item.quantity,
-            lineTotal: item.liveSnapshot.price * item.quantity,
-            href: `/live-product/${item.productId}`,
-            isLive: true,
-          };
-        }
-        const product = products.find((p) => p.id === item.productId);
-        if (!product) return null;
+  // ✅ Cart lines whose product is not in the loaded list are fetched one by one
+  // by document id, instead of being silently dropped from the page.
+  const [fetched, setFetched] = useState<Record<string, Product | null>>({});
+  const requestedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const missingIds = Array.from(
+      new Set(
+        cart.items
+          .filter((i) => !(i.isLive && i.liveSnapshot))
+          .map((i) => i.productId)
+          .filter(
+            (id) =>
+              !!id &&
+              !products.some((p) => p.id === id) &&
+              !requestedRef.current.has(id)
+          )
+      )
+    );
+
+    if (missingIds.length === 0) return;
+    missingIds.forEach((id) => requestedRef.current.add(id));
+
+    let cancelled = false;
+    (async () => {
+      const patch: Record<string, Product | null> = {};
+      await Promise.all(
+        missingIds.map(async (id) => {
+          try {
+            const snap = await getDoc(doc(db, "products", id));
+            patch[id] = snap.exists()
+              ? ({ id: snap.id, ...(snap.data() as object) } as Product)
+              : null;
+          } catch {
+            patch[id] = null;
+          }
+        })
+      );
+      if (!cancelled) setFetched((prev) => ({ ...prev, ...patch }));
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cart.items, products]);
+
+  const cartRows = useMemo<CartRow[]>(() => {
+    return cart.items.map((item) => {
+      const key = `${item.productId}-${item.colorId}`;
+
+      if (item.isLive && item.liveSnapshot) {
         return {
-          key: `${item.productId}-${item.colorId}`,
+          key,
+          productId: item.productId,
+          title: item.liveSnapshot.title,
+          image: item.liveSnapshot.image,
+          price: item.liveSnapshot.price,
+          colorId: item.colorId,
+          size: item.size,
+          quantity: item.quantity,
+          lineTotal: item.liveSnapshot.price * item.quantity,
+          href: `/live-product/${item.productId}`,
+          isLive: true,
+        };
+      }
+
+      const product =
+        products.find((p) => p.id === item.productId) ??
+        fetched[item.productId] ??
+        null;
+
+      if (product) {
+        return {
+          key,
           productId: product.id,
           title: product.title,
           image: product.image,
@@ -47,35 +116,42 @@ export default function CartPage() {
           href: `/product/${product.id}`,
           isLive: false,
         };
-      })
-      .filter(Boolean) as Array<{
-      key: string;
-      productId: string;
-      title: string;
-      image: string;
-      price: number;
-      colorId: string;
-      size?: string;
-      quantity: number;
-      lineTotal: number;
-      href: string;
-      isLive: boolean;
-    }>;
+      }
+
+      // Not resolvable — keep it visible so the customer can remove it.
+      return {
+        key,
+        productId: item.productId,
+        title: "Product no longer available",
+        image: "",
+        price: 0,
+        colorId: item.colorId,
+        size: item.size,
+        quantity: item.quantity,
+        lineTotal: 0,
+        href: "#",
+        isLive: false,
+        missing: true,
+      };
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart.items, products]);
+  }, [cart.items, products, fetched]);
+
+  const availableRows = cartRows.filter((r) => !r.missing);
 
   const isSelected = (key: string) => selected[key] !== false;
   const toggleSelected = (key: string) =>
     setSelected((prev) => ({ ...prev, [key]: !isSelected(key) }));
-  const allSelected = cartRows.every((r) => isSelected(r.key));
+  const allSelected =
+    availableRows.length > 0 && availableRows.every((r) => isSelected(r.key));
   const toggleAll = () => {
     const next = !allSelected;
     const map: Record<string, boolean> = {};
-    cartRows.forEach((r) => (map[r.key] = next));
+    availableRows.forEach((r) => (map[r.key] = next));
     setSelected(map);
   };
 
-  const selectedRows = cartRows.filter((r) => isSelected(r.key));
+  const selectedRows = availableRows.filter((r) => isSelected(r.key));
   const subtotal = selectedRows.reduce((sum, r) => sum + r.lineTotal, 0);
   // Shipping added later by admin — total = subtotal
   const total = subtotal;
@@ -85,11 +161,11 @@ export default function CartPage() {
     router.push(`/checkout?items=${encodeURIComponent(keys)}`);
   };
 
-  const handleQtyChange = (row: (typeof cartRows)[0], raw: string) => {
+  const handleQtyChange = (row: CartRow, raw: string) => {
     setEditingQty((prev) => ({ ...prev, [row.key]: raw }));
   };
 
-  const commitQty = (row: (typeof cartRows)[0]) => {
+  const commitQty = (row: CartRow) => {
     const raw = editingQty[row.key];
     if (raw === undefined) return;
     const parsed = parseInt(raw, 10);
@@ -101,6 +177,22 @@ export default function CartPage() {
       return next;
     });
   };
+
+  // ✅ While the products list is still loading, don't flash "no longer available".
+  if (
+    cart.items.length > 0 &&
+    productsLoading &&
+    cartRows.some((r) => r.missing)
+  ) {
+    return (
+      <div className="min-h-screen bg-bg-secondary pb-32">
+        <TopBar count={cart.items.length} />
+        <div className="flex justify-center py-24">
+          <div className="h-8 w-8 animate-spin rounded-full border-2 border-gold-primary border-t-transparent" />
+        </div>
+      </div>
+    );
+  }
 
   if (cartRows.length === 0) {
     return (
@@ -120,7 +212,7 @@ export default function CartPage() {
 
   return (
     <div className="min-h-screen bg-bg-secondary pb-44">
-      <TopBar count={cartRows.length} onClear={() => cart.clear()} />
+      <TopBar count={availableRows.length} onClear={() => cart.clear()} />
 
       <div className="sticky top-[56px] z-30 border-b border-border-subtle bg-white px-4 py-2.5 shadow-sm md:top-[60px]">
         <div className="mx-auto flex max-w-[1800px] items-center gap-2">
@@ -135,13 +227,43 @@ export default function CartPage() {
             )}
           </button>
           <span className="text-xs font-medium text-text-primary">Select All</span>
-          <span className="ml-auto text-[11px] text-text-muted">{selectedRows.length} of {cartRows.length} selected</span>
+          <span className="ml-auto text-[11px] text-text-muted">{selectedRows.length} of {availableRows.length} selected</span>
         </div>
       </div>
 
       <div className="mx-auto max-w-[1800px] px-3 py-3 md:px-4 md:py-4">
         <div className="space-y-2.5">
           {cartRows.map((row) => {
+            if (row.missing) {
+              return (
+                <div key={row.key} className="rounded-lg border border-dashed border-red-primary/40 bg-white p-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-20 w-20 flex-shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-bg-input text-3xl">
+                      📦
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[12px] font-semibold text-text-primary md:text-sm">
+                        Product no longer available
+                      </p>
+                      <p className="mt-1 text-[11px] text-text-muted">
+                        Qty {row.quantity} · not included in the total
+                      </p>
+                    </div>
+                    <button
+                      aria-label="Remove"
+                      onClick={() => cart.remove(row.productId, row.colorId, row.size)}
+                      className="flex h-8 w-8 items-center justify-center text-text-secondary transition hover:text-red-primary"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="3 6 5 6 21 6" />
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
             const isEditing = editingQty[row.key] !== undefined;
             const inputValue = isEditing
               ? editingQty[row.key]

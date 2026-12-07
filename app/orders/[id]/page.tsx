@@ -205,7 +205,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-text-primary md:text-base">{title}</p>
                     <p className="mt-0.5 text-[11px] text-text-muted md:text-xs">
-                      Qty {item.quantity}
+                      Qty {item.quantity} · {formatBDT(item.price)} each
                       {item.variant ? ` · ${item.variant}` : ""}
                     </p>
                   </div>

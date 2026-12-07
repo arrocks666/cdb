@@ -1,21 +1,21 @@
 // app/api/auth/send-reset-email/route.ts
-// Phone-based password reset.
+// Phone-based password reset, implemented against Google's Identity Toolkit
+// REST API instead of firebase-admin (which cannot load on Netlify: jose v5 is
+// ESM-only and the function is CommonJS).
 //
-// Customer accounts are phone-derived pseudo-emails (01712345678@chinadailybazar.app),
-// so there is no real mailbox to send a link to — we set the password directly.
-// There is no OTP: whoever knows the number can reset the account. That is the
-// existing product behaviour; this file only makes it reliable and safe to fail.
-//
-// Guarantees:
-//   • Always returns JSON (never an HTML 500 page, so the client can always parse it).
-//   • A missing/broken service-account key returns 503 with a human message.
-//   • Accepts every common phone format, including 10 digits with no leading zero.
-//   • Falls back to the `users` collection when the account was not created
-//     with a pseudo-email (real-email signups).
+// Customer accounts are phone-derived pseudo-emails
+// (01712345678@chinadailybazar.app), so there is no mailbox to send a link to —
+// the new password is set directly. There is no OTP: whoever knows the number
+// can reset the account. That is the existing product behaviour.
 
 import { NextRequest } from "next/server";
-import type { Auth, UserRecord } from "firebase-admin/auth";
-import { getAdminAuth, AdminConfigError } from "@/lib/firebaseAdmin";
+import {
+  loadServiceAccount,
+  getGoogleAccessToken,
+  lookupUidByEmail,
+  setPasswordForUid,
+  ServiceAccountError,
+} from "@/lib/serviceAccount";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -28,12 +28,12 @@ function normalizePhone(input: unknown): string | null {
   const digits = String(input ?? "").replace(/\D/g, "");
   if (!digits) return null;
 
-  if (digits.startsWith("880") && digits.length === 13) return "0" + digits.slice(3); // +8801XXXXXXXXX
-  if (digits.startsWith("88") && digits.length === 12) return "0" + digits.slice(2);  // 881XXXXXXXXX
-  if (digits.length === 11 && digits.startsWith("0")) return digits;                  // 01XXXXXXXXX
-  if (digits.length === 10 && digits.startsWith("1")) return "0" + digits;            // 1XXXXXXXXX
+  if (digits.startsWith("880") && digits.length === 13) return "0" + digits.slice(3);
+  if (digits.startsWith("88") && digits.length === 12) return "0" + digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) return digits;
+  if (digits.length === 10 && digits.startsWith("1")) return "0" + digits;
 
-  return digits; // unknown shape: still attempt it rather than reject
+  return digits;
 }
 
 /** Every pseudo-email an account might historically have been created with. */
@@ -55,22 +55,9 @@ function mask(phone: string | null): string {
   return `${phone.slice(0, 4)}****${phone.slice(-2)}`;
 }
 
-/** Lookup by the phone-derived emails. Throws auth/user-not-found only if none match. */
-async function findUserByEmail(auth: Auth, emails: string[]): Promise<UserRecord | null> {
-  for (const email of emails) {
-    try {
-      return await auth.getUserByEmail(email);
-    } catch (err: any) {
-      if (err?.code !== "auth/user-not-found") throw err;
-    }
-  }
-  return null;
-}
-
 /**
- * Fallback for accounts that were created with a real email instead of a
- * pseudo-email: find the uid via the `users` collection, then confirm it exists
- * in Auth. Every failure here is swallowed — this must never block the happy path.
+ * Fallback for accounts created with a real email: find the uid via the `users`
+ * collection. Every failure here is swallowed — it must never block the happy path.
  */
 async function findUidByPhoneInFirestore(phone: unknown): Promise<string | null> {
   const normalized = normalizePhone(phone);
@@ -97,7 +84,7 @@ async function findUidByPhoneInFirestore(phone: unknown): Promise<string | null>
           );
           if (!snap.empty) return snap.docs[0].id;
         } catch {
-          // Missing index / restrictive rules / network — just try the next shape.
+          // missing index / restrictive rules — try the next shape
         }
       }
     }
@@ -113,7 +100,6 @@ export async function POST(request: NextRequest) {
   let phoneForLog: string | null = null;
 
   try {
-    // ---------- 1. Parse + validate input ----------
     let body: any;
     try {
       body = await request.json();
@@ -134,35 +120,34 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ---------- 2. Admin SDK ----------
-    let auth: Auth;
+    // ---- credentials ----
+    let sa;
     try {
-      auth = getAdminAuth();
+      sa = loadServiceAccount();
     } catch (err: any) {
-      if (err instanceof AdminConfigError) {
+      if (err instanceof ServiceAccountError) {
         console.error(
-          `[reset] admin-config-fail reason=${err.reason} phone=${mask(phoneForLog)} :: ${err.message}`
+          `[reset] credentials-fail reason=${err.reason} phone=${mask(phoneForLog)} :: ${err.message}`
         );
         return Response.json({ error: UNAVAILABLE_MESSAGE }, { status: 503 });
       }
       throw err;
     }
 
-    // ---------- 3. Find the account ----------
-    let user = await findUserByEmail(auth, emailCandidates(phone));
+    const accessToken = await getGoogleAccessToken(sa);
 
-    if (!user) {
-      const uid = await findUidByPhoneInFirestore(phone);
-      if (uid) {
-        try {
-          user = await auth.getUser(uid);
-        } catch (err: any) {
-          if (err?.code !== "auth/user-not-found") throw err;
-        }
-      }
+    // ---- find the account ----
+    let uid: string | null = null;
+    for (const email of emailCandidates(phone)) {
+      uid = await lookupUidByEmail(accessToken, sa.projectId, email);
+      if (uid) break;
     }
 
-    if (!user) {
+    if (!uid) {
+      uid = await findUidByPhoneInFirestore(phone);
+    }
+
+    if (!uid) {
       console.warn(`[reset] not-found phone=${mask(phoneForLog)}`);
       return Response.json(
         { error: "No account found with this phone number." },
@@ -170,17 +155,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ---------- 4. Set the password ----------
+    // ---- set the password ----
     try {
-      await auth.updateUser(user.uid, { password: String(newPassword) });
+      await setPasswordForUid(accessToken, sa.projectId, uid, String(newPassword));
     } catch (err: any) {
-      if (err?.code === "auth/invalid-password" || err?.code === "auth/weak-password") {
+      const msg = String(err?.message ?? err);
+      if (msg === "PASSWORD_REJECTED") {
         return Response.json(
           { error: "That password was rejected. Use at least 6 characters." },
           { status: 400 }
         );
       }
-      if (err?.code === "auth/user-not-found") {
+      if (msg === "USER_NOT_FOUND") {
         return Response.json(
           { error: "No account found with this phone number." },
           { status: 404 }
@@ -190,13 +176,13 @@ export async function POST(request: NextRequest) {
     }
 
     console.log(
-      `[reset] ok uid=${user.uid} phone=${mask(phoneForLog)} ms=${Date.now() - started}`
+      `[reset] ok uid=${uid} phone=${mask(phoneForLog)} ms=${Date.now() - started}`
     );
 
     return Response.json({ success: true });
   } catch (err: any) {
     console.error(
-      `[reset] unexpected-fail phone=${mask(phoneForLog)} code=${err?.code ?? "none"} :: ${err?.message ?? err}`
+      `[reset] unexpected-fail phone=${mask(phoneForLog)} :: ${err?.message ?? err}`
     );
     return Response.json(
       { error: "Something went wrong on our side. Please try again in a moment." },
