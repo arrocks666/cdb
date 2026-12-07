@@ -8,6 +8,15 @@ import {
   ReactNode,
 } from "react";
 
+/** Small permanent copy of what the cart line needs to display itself. */
+export type CartSnapshot = {
+  title: string;
+  subtitle?: string;
+  price: number;
+  priceMax?: number;
+  image: string;
+};
+
 export type CartItem = {
   productId: string;
   colorId: string;
@@ -15,6 +24,7 @@ export type CartItem = {
   size?: string;
   quantity: number;
   isLive?: boolean;
+  snapshot?: CartSnapshot;
   liveSnapshot?: {
     id: string;
     title: string;
@@ -36,10 +46,20 @@ export type CartItem = {
   };
 };
 
+type AddableProduct = {
+  id: string;
+  title: string;
+  subtitle?: string;
+  price: number;
+  priceMax?: number;
+  image: string;
+  isLive?: boolean;
+};
+
 type CartContextType = {
   items: CartItem[];
   add: (
-    productId: string,
+    productOrId: string | AddableProduct,
     colorId: string,
     size: string | undefined,
     quantity?: number,
@@ -97,6 +117,51 @@ function sameLine(
   );
 }
 
+/**
+ * ✅ Repair carts saved by older builds, where the whole product object was
+ * stored in the productId field (the `as any` bug on the product page).
+ * The object still holds title/image/price, so the line is recoverable.
+ */
+function normalizeStoredItems(raw: unknown): CartItem[] {
+  if (!Array.isArray(raw)) return [];
+
+  const out: CartItem[] = [];
+
+  for (const entry of raw as any[]) {
+    if (!entry) continue;
+
+    const pid = entry.productId;
+    const quantity = Number(entry.quantity) || 1;
+
+    if (pid && typeof pid === "object") {
+      const id = String(pid.id ?? "");
+      if (!id) continue;
+      out.push({
+        productId: id,
+        colorId: String(entry.colorId ?? "default"),
+        colorLabel: entry.colorLabel ?? pid.colorLabel,
+        size: entry.size,
+        quantity,
+        isLive: entry.isLive,
+        liveSnapshot: entry.liveSnapshot,
+        snapshot: entry.snapshot ?? {
+          title: String(pid.title ?? "Product"),
+          subtitle: pid.subtitle || undefined,
+          price: Number(pid.price ?? 0),
+          priceMax: pid.priceMax || undefined,
+          image: String(pid.image ?? ""),
+        },
+      });
+      continue;
+    }
+
+    if (!pid) continue;
+    out.push({ ...(entry as CartItem), productId: String(pid), quantity });
+  }
+
+  return out;
+}
+
 export function CartProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<CartItem[]>([]);
   const [hydrated, setHydrated] = useState(false);
@@ -104,7 +169,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) setItems(JSON.parse(raw));
+      if (raw) setItems(normalizeStoredItems(JSON.parse(raw)));
     } catch {}
     setHydrated(true);
   }, []);
@@ -117,24 +182,45 @@ export function CartProvider({ children }: { children: ReactNode }) {
   }, [items, hydrated]);
 
   const add = (
-    productId: string,
+    productOrId: string | AddableProduct,
     colorId: string,
     size: string | undefined,
     quantity = 1,
     colorLabel?: string
   ) => {
+    const isObject = typeof productOrId !== "string";
+    const productId = isObject
+      ? String((productOrId as AddableProduct).id ?? "")
+      : String(productOrId);
+
+    if (!productId) return;
+
+    const snapshot: CartSnapshot | undefined = isObject
+      ? {
+          title: String((productOrId as AddableProduct).title ?? "Product"),
+          subtitle: (productOrId as AddableProduct).subtitle || undefined,
+          price: Number((productOrId as AddableProduct).price ?? 0),
+          priceMax: (productOrId as AddableProduct).priceMax || undefined,
+          image: String((productOrId as AddableProduct).image ?? ""),
+        }
+      : undefined;
+
     setItems((prev) => {
       const existing = prev.find((x) => sameLine(x, productId, colorId, size));
       if (existing) {
         return prev.map((x) =>
           sameLine(x, productId, colorId, size)
-            ? { ...x, quantity: x.quantity + quantity }
+            ? {
+                ...x,
+                quantity: x.quantity + quantity,
+                snapshot: snapshot ?? x.snapshot,
+              }
             : x
         );
       }
       return [
         ...prev,
-        { productId, colorId, colorLabel, size, quantity },
+        { productId, colorId, colorLabel, size, quantity, snapshot },
       ];
     });
   };

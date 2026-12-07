@@ -41,6 +41,7 @@ export default function CartPage() {
       new Set(
         cart.items
           .filter((i) => !(i.isLive && i.liveSnapshot))
+          .filter((i) => !i.snapshot)
           .map((i) => i.productId)
           .filter(
             (id) =>
@@ -118,7 +119,26 @@ export default function CartPage() {
         };
       }
 
-      // Not resolvable — keep it visible so the customer can remove it.
+      // ✅ Saved snapshot: show the line even if the product doc is missing.
+      if (item.snapshot) {
+        return {
+          key,
+          productId: item.productId,
+          title: item.snapshot.title,
+          image: item.snapshot.image,
+          price: item.snapshot.price,
+          colorId: item.colorId,
+          size: item.size,
+          quantity: item.quantity,
+          lineTotal: item.snapshot.price * item.quantity,
+          href: item.isLive
+            ? `/live-product/${item.productId}`
+            : `/product/${item.productId}`,
+          isLive: !!item.isLive,
+        };
+      }
+
+      // Not resolvable at all — keep it visible so the customer can remove it.
       return {
         key,
         productId: item.productId,
